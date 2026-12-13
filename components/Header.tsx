@@ -25,6 +25,9 @@ export default function Header() {
           <Link href="/vehicule" className="text-muted text-sm font-medium hover:text-text transition-colors">
             Par plaque
           </Link>
+          <Link href="/diagnostic-usb" className="text-muted text-sm font-medium hover:text-text transition-colors">
+            Diagnostic USB
+          </Link>
         </nav>
       </div>
     </header>

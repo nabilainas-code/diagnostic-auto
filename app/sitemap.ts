@@ -11,6 +11,7 @@ export default function sitemap(): MetadataRoute.Sitemap {
     { url: `${BASE_URL}/codes`, changeFrequency: "weekly", priority: 0.9 },
     { url: `${BASE_URL}/vehicule`, changeFrequency: "monthly", priority: 0.5 },
     { url: `${BASE_URL}/pannes`, changeFrequency: "monthly", priority: 0.6 },
+    { url: `${BASE_URL}/diagnostic-usb`, changeFrequency: "monthly", priority: 0.6 },
   ];
 
   const categorieRoutes: MetadataRoute.Sitemap = categories.map((c) => ({
