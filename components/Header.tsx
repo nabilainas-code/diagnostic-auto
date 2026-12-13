@@ -26,7 +26,7 @@ export default function Header() {
             Par plaque
           </Link>
           <Link href="/diagnostic-usb" className="text-muted text-sm font-medium hover:text-text transition-colors">
-            Diagnostic USB
+            Diagnostic OBD
           </Link>
         </nav>
       </div>
