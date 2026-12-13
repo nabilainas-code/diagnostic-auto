@@ -12,21 +12,13 @@ import {
   estGroupePsa,
   protocoleEstCan,
 } from "@/lib/elm327";
-
-// Types minimaux de l'API Web Serial (absente des types DOM de TypeScript).
-interface PortSerie {
-  open(options: { baudRate: number }): Promise<void>;
-  close(): Promise<void>;
-  readable: ReadableStream<Uint8Array> | null;
-  writable: WritableStream<Uint8Array> | null;
-}
-interface ApiSerie {
-  requestPort(): Promise<PortSerie>;
-}
-function apiSerie(): ApiSerie | null {
-  if (typeof navigator === "undefined") return null;
-  return (navigator as Navigator & { serial?: ApiSerie }).serial ?? null;
-}
+import {
+  bluetoothDisponible,
+  ouvrirBluetooth,
+  ouvrirSerie,
+  serieDisponible,
+  type Liaison,
+} from "@/lib/transports";
 
 type Etat = "deconnecte" | "connexion" | "connecte" | "erreur";
 type InfoCode = { titre: string; severite: string } | null;
@@ -39,7 +31,9 @@ interface LigneJournal {
 const VITESSES = [38400, 9600, 115200, 500000];
 
 export default function ConnexionObd() {
-  const [compatible, setCompatible] = useState<boolean | null>(null);
+  const [compatible, setCompatible] = useState<{ serie: boolean; ble: boolean } | null>(null);
+  const [liaisonNom, setLiaisonNom] = useState<string>("");
+  const [modeTente, setModeTente] = useState<"serie" | "ble">("serie");
   const [etat, setEtat] = useState<Etat>("deconnecte");
   const [message, setMessage] = useState<string>("");
   const [vitesse, setVitesse] = useState(38400);
@@ -56,8 +50,7 @@ export default function ConnexionObd() {
   const [journal, setJournal] = useState<LigneJournal[]>([]);
   const [copie, setCopie] = useState<string>("");
 
-  const port = useRef<PortSerie | null>(null);
-  const lecteur = useRef<ReadableStreamDefaultReader<Uint8Array> | null>(null);
+  const liaison = useRef<Liaison | null>(null);
   const tampon = useRef("");
   const attente = useRef<((texte: string) => void) | null>(null);
   const file = useRef<Promise<unknown>>(Promise.resolve());
@@ -67,7 +60,7 @@ export default function ConnexionObd() {
   useEffect(() => {
     // Détection côté navigateur uniquement, après le rendu serveur.
     // eslint-disable-next-line react-hooks/set-state-in-effect
-    setCompatible(apiSerie() !== null);
+    setCompatible({ serie: serieDisponible(), ble: bluetoothDisponible() });
   }, []);
 
   const noter = useCallback((sens: LigneJournal["sens"], texte: string) => {
@@ -81,9 +74,9 @@ export default function ConnexionObd() {
       const tache = file.current.then(
         () =>
           new Promise<string>((resolve, reject) => {
-            const ecrivain = port.current?.writable?.getWriter();
-            if (!ecrivain) {
-              reject(new Error("Port non ouvert"));
+            const l = liaison.current;
+            if (!l) {
+              reject(new Error("Adaptateur non connecté"));
               return;
             }
             const minuterie = setTimeout(() => {
@@ -97,9 +90,11 @@ export default function ConnexionObd() {
             };
             tampon.current = "";
             noter("→", commande);
-            ecrivain
-              .write(new TextEncoder().encode(commande + "\r"))
-              .finally(() => ecrivain.releaseLock());
+            l.ecrire(commande + "\r").catch((e: Error) => {
+              clearTimeout(minuterie);
+              attente.current = null;
+              reject(e);
+            });
           }),
       );
       file.current = tache.catch(() => undefined);
@@ -112,40 +107,23 @@ export default function ConnexionObd() {
     [noter],
   );
 
-  const boucleLecture = useCallback(async (p: PortSerie) => {
-    if (!p.readable) return;
-    const r = p.readable.getReader();
-    lecteur.current = r;
-    const decodeur = new TextDecoder();
-    try {
-      for (;;) {
-        const { value, done } = await r.read();
-        if (done) break;
-        tampon.current += decodeur.decode(value, { stream: true });
-        if (tampon.current.includes(">") && attente.current) {
-          const texte = tampon.current;
-          tampon.current = "";
-          attente.current(texte);
-        }
-      }
-    } catch {
-      // Port débranché ou fermé : la déconnexion est gérée ailleurs.
-    } finally {
-      r.releaseLock();
+  // Données reçues de l'adaptateur, quelle que soit la liaison : une
+  // réponse est complète quand l'invite ">" arrive.
+  const recevoir = useCallback((texte: string) => {
+    tampon.current += texte;
+    if (tampon.current.includes(">") && attente.current) {
+      const complet = tampon.current;
+      tampon.current = "";
+      attente.current(complet);
     }
   }, []);
 
   const deconnecter = useCallback(async () => {
     directActif.current = false;
     setDirect(false);
-    try {
-      await lecteur.current?.cancel();
-    } catch {}
-    try {
-      await port.current?.close();
-    } catch {}
-    port.current = null;
-    lecteur.current = null;
+    const l = liaison.current;
+    liaison.current = null;
+    await l?.fermer();
     setEtat("deconnecte");
   }, []);
 
@@ -179,16 +157,23 @@ export default function ConnexionObd() {
     }
   }, [envoyer, recupererInfos]);
 
-  const connecter = useCallback(async () => {
-    const serie = apiSerie();
-    if (!serie) return;
+  const connecter = useCallback(async (mode: "serie" | "ble") => {
     setMessage("");
+    setModeTente(mode);
     setEtat("connexion");
     try {
-      const p = await serie.requestPort();
-      await p.open({ baudRate: vitesse });
-      port.current = p;
-      void boucleLecture(p);
+      const rappels = {
+        recevoir,
+        perdue: () => {
+          if (!liaison.current) return;
+          noter("!", "Connexion perdue");
+          setMessage("La connexion avec l'adaptateur a été perdue (débranché, contact coupé ou trop loin).");
+          void deconnecter().then(() => setEtat("erreur"));
+        },
+      };
+      const l = mode === "ble" ? await ouvrirBluetooth(rappels) : await ouvrirSerie(vitesse, rappels);
+      liaison.current = l;
+      setLiaisonNom(l.nom);
 
       const id = await envoyer("ATZ", 5000);
       setAdaptateur(id.split(/\s*\n\s*/).filter(Boolean).pop() ?? id);
@@ -218,14 +203,16 @@ export default function ConnexionObd() {
       }
       setMessage(
         err.name === "NetworkError" || err.name === "InvalidStateError"
-          ? "Le port est déjà utilisé par un autre logiciel, ou l'adaptateur a été débranché."
+          ? mode === "ble"
+            ? "Connexion Bluetooth impossible. Rapprochez-vous de la voiture, vérifiez que le contact est mis et que l'adaptateur n'est pas déjà connecté à une autre application."
+            : "Le port est déjà utilisé par un autre logiciel, ou l'adaptateur a été débranché."
           : err.message,
       );
       noter("!", err.message);
       await deconnecter();
       setEtat("erreur");
     }
-  }, [vitesse, boucleLecture, envoyer, deconnecter, lireCodes, noter]);
+  }, [vitesse, recevoir, envoyer, deconnecter, lireCodes, noter]);
 
   const effacerCodes = useCallback(async () => {
     const ok = window.confirm(
@@ -255,7 +242,7 @@ export default function ConnexionObd() {
     }
     directActif.current = true;
     setDirect(true);
-    while (directActif.current && port.current) {
+    while (directActif.current && liaison.current) {
       for (const m of MESURES) {
         if (!directActif.current) break;
         try {
@@ -282,7 +269,7 @@ export default function ConnexionObd() {
   const rapport = () => {
     const ligneCode = (c: string) => `- ${c}${infos[c] ? ` : ${infos[c]!.titre}` : ""}`;
     const lignes = [
-      "Rapport de diagnostic (Panne Résolue, adaptateur OBD2 USB)",
+      `Rapport de diagnostic (Panne Résolue, adaptateur OBD2 ${liaisonNom || "USB"})`,
       `Date : ${new Date().toLocaleString("fr-FR")}`,
       `VIN : ${vin ?? "non lu"}${vin && constructeurDuVin(vin) ? ` (${constructeurDuVin(vin)})` : ""}`,
       `Protocole : ${protocole || "?"} · Tension : ${tension || "?"}`,
@@ -302,13 +289,14 @@ export default function ConnexionObd() {
 
   if (compatible === null) return null;
 
-  if (!compatible) {
+  if (!compatible.serie && !compatible.ble) {
     return (
       <div className="bg-surface border border-[#E5484D]/50 rounded-xl p-5 text-sm leading-relaxed">
         <div className="font-display font-semibold text-base mb-1.5">Navigateur non compatible</div>
-        La connexion USB à la voiture passe par l&apos;API Web Serial, disponible uniquement sur{" "}
-        <strong>Google Chrome, Microsoft Edge ou Opera, sur ordinateur</strong> (Windows, Mac, Linux,
-        ChromeOS). Elle ne fonctionne pas sur Firefox, Safari, ni sur téléphone.
+        Ce navigateur ne sait pas parler à un adaptateur OBD2. Utilisez{" "}
+        <strong>Google Chrome ou Microsoft Edge sur ordinateur</strong> (USB ou Bluetooth), ou{" "}
+        <strong>Google Chrome sur téléphone Android</strong> (Bluetooth basse consommation). Firefox,
+        Safari et les iPhone ne sont pas compatibles.
       </div>
     );
   }
@@ -331,7 +319,7 @@ export default function ConnexionObd() {
             {connecte ? "Voiture connectée" : etat === "connexion" ? "Connexion en cours…" : "Non connecté"}
           </span>
           <div className="flex-1" />
-          {!connecte && (
+          {!connecte && compatible.serie && (
             <label className="text-xs text-muted flex items-center gap-2">
               Vitesse
               <select
@@ -356,24 +344,41 @@ export default function ConnexionObd() {
               Déconnecter
             </button>
           ) : (
-            <button
-              onClick={() => void connecter()}
-              disabled={etat === "connexion"}
-              className="px-5 py-2.5 rounded-lg bg-amber text-bg font-semibold text-sm hover:brightness-110 disabled:opacity-50"
-            >
-              Se connecter en USB
-            </button>
+            <>
+              {compatible.serie && (
+                <button
+                  onClick={() => void connecter("serie")}
+                  disabled={etat === "connexion"}
+                  className="px-5 py-2.5 rounded-lg bg-amber text-bg font-semibold text-sm hover:brightness-110 disabled:opacity-50"
+                >
+                  Se connecter en USB
+                </button>
+              )}
+              {compatible.ble && (
+                <button
+                  onClick={() => void connecter("ble")}
+                  disabled={etat === "connexion"}
+                  className={`px-5 py-2.5 rounded-lg font-semibold text-sm disabled:opacity-50 ${
+                    compatible.serie
+                      ? "border border-cyan text-cyan hover:bg-cyan/10"
+                      : "bg-cyan text-bg hover:brightness-110"
+                  }`}
+                >
+                  Se connecter en Bluetooth
+                </button>
+              )}
+            </>
           )}
         </div>
         {message && (
           <p className="mt-3 text-sm text-[#E5484D] leading-relaxed">
             {message}
-            {etat === "erreur" && " Essayez une autre vitesse (38400 ou 9600 bauds pour la plupart des ELM327 USB)."}
+            {etat === "erreur" && modeTente === "serie" && " Essayez une autre vitesse (38400 ou 9600 bauds pour la plupart des ELM327 USB)."}
           </p>
         )}
         {connecte && (
           <dl className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4 text-sm">
-            <Info label="Adaptateur" valeur={adaptateur} />
+            <Info label="Adaptateur" valeur={`${adaptateur}${liaisonNom ? ` · ${liaisonNom}` : ""}`} />
             <Info label="Protocole" valeur={protocole} />
             <Info label="Batterie" valeur={tension} />
             <Info label="Constructeur" valeur={constructeur ?? (vin ? "Inconnu" : "—")} />
