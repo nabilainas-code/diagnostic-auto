@@ -6,7 +6,7 @@ import ConnexionObd from "@/components/ConnexionObd";
 export const metadata: Metadata = {
   title: "Diagnostic USB : lire les codes défaut de sa voiture | Panne Résolue",
   description:
-    "Branchez un adaptateur OBD2 USB (ELM327) sur votre ordinateur : lisez le VIN, les codes défaut et les données moteur en direct, et voyez ce qui peut être mis à jour.",
+    "Branchez un adaptateur OBD2 USB (ELM327) sur votre ordinateur : lisez le VIN, les codes défaut, l'arrêt sur image, l'état des tests anti-pollution avant le contrôle technique et plus de 30 données moteur en direct.",
 };
 
 export default function DiagnosticUsbPage() {
@@ -24,7 +24,7 @@ export default function DiagnosticUsbPage() {
         </h1>
         <p className="text-muted text-sm mt-2.5 max-w-2xl leading-relaxed">
           Avec un adaptateur OBD2 USB (type ELM327, 15 à 30 €), lisez directement depuis ce site le
-          numéro VIN, les codes défaut et les données moteur en direct. L&apos;outil vous indique ensuite
+          numéro VIN, les codes défaut (y compris permanents) et leur arrêt sur image, vérifiez si la voiture est prête pour le contrôle technique, suivez plus de 30 données moteur en courbes et enregistrez un trajet. L&apos;outil vous indique ensuite
           ce qui peut être mis à jour, et comment.
         </p>
 

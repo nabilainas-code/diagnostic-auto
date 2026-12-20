@@ -5,13 +5,21 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import {
   MESURES,
   constructeurDuVin,
+  decoderCodeFige,
   decoderCodesDefaut,
   decoderMesure,
+  decoderMesureFigee,
+  decoderMoniteurs,
+  decoderPidsSupportes,
   decoderVin,
   erreurElm,
   estGroupePsa,
   protocoleEstCan,
+  type EtatMoniteurs,
+  type MesureDirecte,
 } from "@/lib/elm327";
+import Sparkline from "@/components/obd/Sparkline";
+import CarteMoniteurs from "@/components/obd/CarteMoniteurs";
 
 // Types minimaux de l'API Web Serial (absente des types DOM de TypeScript).
 interface PortSerie {
@@ -37,6 +45,24 @@ interface LigneJournal {
 }
 
 const VITESSES = [38400, 9600, 115200, 500000];
+const POINTS_COURBE = 60;
+const PAR_DEFAUT = MESURES.filter((m) => m.essentiel).map((m) => m.pid);
+
+interface ArretSurImage {
+  code: string | null;
+  valeurs: { mesure: MesureDirecte; valeur: number }[];
+}
+
+const formater = (m: MesureDirecte, v: number) => v.toFixed(m.decimales ?? 0);
+
+// Une demande qui échoue (NO DATA, "?", délai) vaut "pas de réponse".
+async function essayer<T>(f: () => Promise<T>): Promise<T | null> {
+  try {
+    return await f();
+  } catch {
+    return null;
+  }
+}
 
 export default function ConnexionObd() {
   const [compatible, setCompatible] = useState<boolean | null>(null);
@@ -52,6 +78,14 @@ export default function ConnexionObd() {
   const [infos, setInfos] = useState<Record<string, InfoCode>>({});
   const [mesures, setMesures] = useState<Record<string, number | null>>({});
   const [direct, setDirect] = useState(false);
+  const [supportes, setSupportes] = useState<Set<number> | null>(null);
+  const [selection, setSelection] = useState<string[]>(PAR_DEFAUT);
+  const [historique, setHistorique] = useState<Record<string, number[]>>({});
+  const [moniteurs, setMoniteurs] = useState<EtatMoniteurs | null>(null);
+  const [codesPermanents, setCodesPermanents] = useState<string[] | null>(null);
+  const [figee, setFigee] = useState<ArretSurImage | null>(null);
+  const [enregistre, setEnregistre] = useState(false);
+  const [nbLignes, setNbLignes] = useState(0);
   const [occupe, setOccupe] = useState(false);
   const [journal, setJournal] = useState<LigneJournal[]>([]);
   const [copie, setCopie] = useState<string>("");
@@ -63,6 +97,9 @@ export default function ConnexionObd() {
   const file = useRef<Promise<unknown>>(Promise.resolve());
   const can = useRef(true);
   const directActif = useRef(false);
+  const selectionRef = useRef<string[]>(PAR_DEFAUT);
+  const enregistreRef = useRef(false);
+  const lignesCsv = useRef<{ t: Date; v: Record<string, number | null> }[]>([]);
 
   useEffect(() => {
     // Détection côté navigateur uniquement, après le rendu serveur.
@@ -169,9 +206,17 @@ export default function ConnexionObd() {
       const enregistres = erreurElm(r03)?.includes("NO DATA") ? [] : decoderCodesDefaut(r03, 0x43, can.current);
       const r07 = await envoyer("07", 10000);
       const enAttente = erreurElm(r07)?.includes("NO DATA") ? [] : decoderCodesDefaut(r07, 0x47, can.current);
+      // Codes permanents (mode 0A) : effaçables seulement par le calculateur
+      // lui-même, une fois la réparation validée. Absents avant ~2010.
+      const r0a = await essayer(() => envoyer("0A", 10000));
+      const permanents = r0a && !erreurElm(r0a) ? decoderCodesDefaut(r0a, 0x4a, can.current) : null;
+      const r0101 = await essayer(() => envoyer("0101", 6000));
       setCodes(enregistres);
       setCodesEnAttente(enAttente);
-      await recupererInfos([...new Set([...enregistres, ...enAttente])]);
+      setCodesPermanents(permanents);
+      setMoniteurs(r0101 ? decoderMoniteurs(r0101) : null);
+      setFigee(null);
+      await recupererInfos([...new Set([...enregistres, ...enAttente, ...(permanents ?? [])])]);
     } catch (e) {
       setMessage((e as Error).message);
     } finally {
@@ -203,6 +248,20 @@ export default function ConnexionObd() {
       can.current = protocoleEstCan(dpn);
       setProtocole((await envoyer("ATDP")).replace(/^AUTO,\s*/i, ""));
       setEtat("connecte");
+
+      // Capteurs que la voiture sait fournir : par tranches de 32 PID.
+      const pids = new Set(decoderPidsSupportes(essai, 0x00));
+      for (const base of [0x20, 0x40, 0x60]) {
+        if (!pids.has(base)) break;
+        const r = await essayer(() => envoyer("01" + base.toString(16).toUpperCase().padStart(2, "0")));
+        if (r) for (const p of decoderPidsSupportes(r, base)) pids.add(p);
+      }
+      if (pids.size > 0) {
+        setSupportes(pids);
+        const choix = PAR_DEFAUT.filter((p) => pids.has(parseInt(p, 16)));
+        selectionRef.current = choix;
+        setSelection(choix);
+      }
 
       setOccupe(true);
       const rVin = await envoyer("0902", 10000).catch(() => "");
@@ -247,6 +306,25 @@ export default function ConnexionObd() {
     }
   }, [envoyer, lireCodes]);
 
+  const lireArretSurImage = useCallback(async () => {
+    setOccupe(true);
+    try {
+      const rCode = await essayer(() => envoyer("020200", 6000));
+      const code = rCode ? decoderCodeFige(rCode) : null;
+      const valeurs: ArretSurImage["valeurs"] = [];
+      for (const m of MESURES) {
+        if (supportes && !supportes.has(parseInt(m.pid, 16))) continue;
+        const r = await essayer(() => envoyer("02" + m.pid + "00", 4000));
+        const v = r && !erreurElm(r) ? decoderMesureFigee(r, m) : null;
+        if (v != null) valeurs.push({ mesure: m, valeur: v });
+      }
+      setFigee({ code, valeurs });
+      if (code) await recupererInfos([code]);
+    } finally {
+      setOccupe(false);
+    }
+  }, [envoyer, supportes, recupererInfos]);
+
   const basculerDirect = useCallback(async () => {
     if (directActif.current) {
       directActif.current = false;
@@ -256,20 +334,66 @@ export default function ConnexionObd() {
     directActif.current = true;
     setDirect(true);
     while (directActif.current && port.current) {
-      for (const m of MESURES) {
+      const tour: Record<string, number | null> = {};
+      for (const pid of selectionRef.current) {
         if (!directActif.current) break;
-        try {
-          const r = await envoyer("01" + m.pid, 4000);
-          setMesures((s) => ({ ...s, [m.pid]: decoderMesure(r, m) }));
-        } catch {
-          setMesures((s) => ({ ...s, [m.pid]: null }));
+        const m = MESURES.find((x) => x.pid === pid);
+        if (!m) continue;
+        const r = await essayer(() => envoyer("01" + pid, 4000));
+        const v = r ? decoderMesure(r, m) : null;
+        tour[pid] = v;
+        setMesures((s) => ({ ...s, [pid]: v }));
+        if (v != null) {
+          setHistorique((h) => ({ ...h, [pid]: [...(h[pid] ?? []).slice(-(POINTS_COURBE - 1)), v] }));
         }
       }
-      try {
-        setTension(await envoyer("ATRV", 2000));
-      } catch {}
+      if (enregistreRef.current && Object.keys(tour).length > 0) {
+        lignesCsv.current.push({ t: new Date(), v: tour });
+        setNbLignes(lignesCsv.current.length);
+      }
+      const rv = await essayer(() => envoyer("ATRV", 2000));
+      if (rv) setTension(rv);
+      // Sans mesure choisie, on évite de saturer l'adaptateur.
+      if (selectionRef.current.length === 0) await new Promise((r) => setTimeout(r, 1000));
     }
   }, [envoyer]);
+
+  const basculerMesure = useCallback((pid: string) => {
+    setSelection((s) => {
+      const suivante = s.includes(pid) ? s.filter((p) => p !== pid) : [...s, pid];
+      selectionRef.current = suivante;
+      return suivante;
+    });
+  }, []);
+
+  const basculerEnregistrement = useCallback(() => {
+    if (!enregistreRef.current) {
+      lignesCsv.current = [];
+      setNbLignes(0);
+    }
+    enregistreRef.current = !enregistreRef.current;
+    setEnregistre(enregistreRef.current);
+  }, []);
+
+  // CSV au format français (point-virgule, virgule décimale) : s'ouvre
+  // directement dans Excel ou LibreOffice.
+  const exporterCsv = useCallback(() => {
+    const lignes = lignesCsv.current;
+    if (lignes.length === 0) return;
+    const colonnes = MESURES.filter((m) => lignes.some((l) => m.pid in l.v));
+    const entete = ["Heure", ...colonnes.map((m) => `${m.libelle}${m.unite ? ` (${m.unite})` : ""}`)];
+    const corps = lignes.map((l) => [
+      l.t.toLocaleTimeString("fr-FR"),
+      ...colonnes.map((m) => (l.v[m.pid] == null ? "" : formater(m, l.v[m.pid]!).replace(".", ","))),
+    ]);
+    const csv = "\uFEFF" + [entete, ...corps].map((r) => r.join(";")).join("\r\n");
+    const url = URL.createObjectURL(new Blob([csv], { type: "text/csv;charset=utf-8" }));
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `diagnostic-${new Date().toISOString().slice(0, 19).replace(/[T:]/g, "-")}.csv`;
+    a.click();
+    URL.revokeObjectURL(url);
+  }, []);
 
   const copier = useCallback(async (texte: string, cle: string) => {
     try {
@@ -292,10 +416,27 @@ export default function ConnexionObd() {
       `Codes en attente (${codesEnAttente?.length ?? 0}) :`,
       ...(codesEnAttente?.length ? codesEnAttente.map(ligneCode) : ["- aucun"]),
     ];
+    if (codesPermanents) {
+      lignes.push(`Codes permanents (${codesPermanents.length}) :`);
+      lignes.push(...(codesPermanents.length ? codesPermanents.map(ligneCode) : ["- aucun"]));
+    }
+    if (moniteurs) {
+      const restants = moniteurs.moniteurs.filter((m) => !m.termine);
+      lignes.push(
+        "",
+        `Voyant moteur : ${moniteurs.voyant ? "ALLUMÉ" : "éteint"} · Moteur ${moniteurs.diesel ? "diesel" : "essence"}`,
+        `Tests anti-pollution : ${moniteurs.moniteurs.length - restants.length}/${moniteurs.moniteurs.length} terminés` +
+          (restants.length ? ` (non terminés : ${restants.map((m) => m.nom).join(", ")})` : ""),
+      );
+    }
+    if (figee?.valeurs.length) {
+      lignes.push("", `Arrêt sur image${figee.code ? ` (défaut ${figee.code})` : ""} :`);
+      for (const { mesure: m, valeur } of figee.valeurs) lignes.push(`- ${m.libelle} : ${formater(m, valeur)} ${m.unite}`);
+    }
     const valeurs = MESURES.filter((m) => mesures[m.pid] != null);
     if (valeurs.length) {
       lignes.push("", "Mesures :");
-      for (const m of valeurs) lignes.push(`- ${m.libelle} : ${mesures[m.pid]!.toFixed(m.decimales ?? 0)} ${m.unite}`);
+      for (const m of valeurs) lignes.push(`- ${m.libelle} : ${formater(m, mesures[m.pid]!)} ${m.unite}`);
     }
     return lignes.join("\n");
   };
@@ -316,6 +457,8 @@ export default function ConnexionObd() {
   const connecte = etat === "connecte";
   const constructeur = vin ? constructeurDuVin(vin) : null;
   const psa = vin ? estGroupePsa(vin) : false;
+  const disponibles = supportes ? MESURES.filter((m) => supportes.has(parseInt(m.pid, 16))) : MESURES;
+  const suivies = disponibles.filter((m) => selection.includes(m.pid));
 
   return (
     <div className="space-y-5">
@@ -429,13 +572,59 @@ export default function ConnexionObd() {
               <>
                 <ListeCodes titre="Enregistrés (voyant)" liste={codes} infos={infos} />
                 <ListeCodes titre="En attente (pas encore confirmés)" liste={codesEnAttente} infos={infos} />
+                <ListeCodes titre="Permanents (s'effacent seuls après réparation)" liste={codesPermanents} infos={infos} />
               </>
+            )}
+            {!!codes?.length && (
+              <div className="mt-4 border-t border-line pt-4">
+                <div className="flex flex-wrap items-center gap-3">
+                  <div className="flex-1 min-w-[12rem]">
+                    <div className="font-semibold text-sm">Arrêt sur image</div>
+                    <div className="text-muted text-xs mt-0.5 leading-relaxed">
+                      L&apos;état du moteur figé au moment où le défaut est apparu : à chaud, à froid,
+                      en roulant ? Très utile pour le garagiste.
+                    </div>
+                  </div>
+                  <button
+                    onClick={() => void lireArretSurImage()}
+                    disabled={occupe || direct}
+                    className="text-sm px-4 py-2 rounded-lg border border-line hover:border-amber disabled:opacity-50"
+                  >
+                    {figee ? "Relire" : "Lire"}
+                  </button>
+                </div>
+                {figee &&
+                  (figee.valeurs.length === 0 ? (
+                    <p className="text-muted text-sm mt-3">Aucune donnée figée enregistrée par le calculateur.</p>
+                  ) : (
+                    <>
+                      {figee.code && (
+                        <p className="text-sm mt-3">
+                          Déclenché par <span className="font-mono text-amber">{figee.code}</span>
+                          {infos[figee.code] && <span className="text-muted"> · {infos[figee.code]!.titre}</span>}
+                        </p>
+                      )}
+                      <dl className="grid grid-cols-2 sm:grid-cols-3 gap-2 mt-3 text-sm">
+                        {figee.valeurs.map(({ mesure: m, valeur }) => (
+                          <div key={m.pid} className="bg-surface-2 border border-line rounded-lg px-3 py-2">
+                            <dt className="text-muted text-xs">{m.libelle}</dt>
+                            <dd className="font-mono mt-0.5">
+                              {formater(m, valeur)} <span className="text-muted text-xs">{m.unite}</span>
+                            </dd>
+                          </div>
+                        ))}
+                      </dl>
+                    </>
+                  ))}
+              </div>
             )}
             <p className="text-muted text-xs mt-4 leading-relaxed">
               Un adaptateur ELM327 lit le calculateur moteur (normes OBD2). Les défauts des autres
               calculateurs (BSI, airbag, ABS, écran) demandent un outil constructeur comme DiagBox.
             </p>
           </section>
+
+          {moniteurs && <CarteMoniteurs etat={moniteurs} />}
 
           {/* Données en direct */}
           <section className="bg-surface border border-line rounded-xl p-5">
@@ -452,15 +641,70 @@ export default function ConnexionObd() {
               </button>
             </div>
             <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 mt-4">
-              {MESURES.map((m) => (
+              {suivies.map((m) => (
                 <div key={m.pid} className="bg-surface-2 border border-line rounded-lg p-3">
                   <div className="text-muted text-xs leading-snug min-h-[2rem]">{m.libelle}</div>
                   <div className="font-mono text-xl mt-1">
-                    {mesures[m.pid] == null ? "—" : mesures[m.pid]!.toFixed(m.decimales ?? 0)}
+                    {mesures[m.pid] == null ? "—" : formater(m, mesures[m.pid]!)}
                     <span className="text-muted text-xs ml-1">{m.unite}</span>
                   </div>
+                  <Sparkline valeurs={historique[m.pid] ?? []} />
                 </div>
               ))}
+            </div>
+            {suivies.length === 0 && <p className="text-muted text-sm mt-3">Choisissez au moins une mesure ci-dessous.</p>}
+
+            <details className="mt-4">
+              <summary className="cursor-pointer text-sm text-muted">
+                Choisir les mesures ({selection.length} suivies sur {disponibles.length}
+                {supportes ? " fournies par votre voiture" : ""})
+              </summary>
+              <p className="text-muted text-xs mt-2">
+                Plus il y a de mesures suivies, plus le rafraîchissement est lent (environ 0,1 s par mesure).
+              </p>
+              <div className="grid sm:grid-cols-2 gap-x-4 gap-y-1.5 mt-3">
+                {disponibles.map((m) => (
+                  <label key={m.pid} className="flex items-center gap-2 text-sm cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={selection.includes(m.pid)}
+                      onChange={() => basculerMesure(m.pid)}
+                      className="accent-amber"
+                    />
+                    {m.libelle}
+                    {m.unite && <span className="text-muted text-xs">({m.unite})</span>}
+                  </label>
+                ))}
+              </div>
+            </details>
+
+            <div className="flex flex-wrap items-center gap-3 mt-4 border-t border-line pt-4">
+              <div className="flex-1 min-w-[12rem] text-sm">
+                <div className="font-semibold">Enregistrer un trajet</div>
+                <div className="text-muted text-xs mt-0.5">
+                  {enregistre
+                    ? `${nbLignes} relevé${nbLignes > 1 ? "s" : ""} enregistré${nbLignes > 1 ? "s" : ""}…`
+                    : nbLignes > 0
+                      ? `${nbLignes} relevés prêts à télécharger (Excel, LibreOffice).`
+                      : "Démarrez les données en direct, puis enregistrez pour obtenir un fichier tableur."}
+                </div>
+              </div>
+              <button
+                onClick={basculerEnregistrement}
+                disabled={!direct && !enregistre}
+                className={`text-sm px-4 py-2 rounded-lg disabled:opacity-40 ${
+                  enregistre ? "bg-[#E5484D] text-bg font-semibold" : "border border-line hover:border-[#E5484D]"
+                }`}
+              >
+                {enregistre ? "■ Arrêter" : "● Enregistrer"}
+              </button>
+              <button
+                onClick={exporterCsv}
+                disabled={nbLignes === 0}
+                className="text-sm px-4 py-2 rounded-lg border border-line hover:border-amber disabled:opacity-40"
+              >
+                Télécharger (CSV)
+              </button>
             </div>
           </section>
 
